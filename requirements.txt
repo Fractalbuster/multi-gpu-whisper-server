@@ -1,8 +1,8 @@
-faster-whisper
-fastapi
-uvicorn
-python-multipart
-numpy
-imageio-ffmpeg
+faster-whisper>=1.0,<2
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+numpy>=1.24
+imageio-ffmpeg>=0.4.9
 nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
