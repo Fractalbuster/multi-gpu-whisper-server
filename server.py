@@ -41,9 +41,12 @@ HOST = CFG.get("HOST", "127.0.0.1")
 MAX_BYTES = int(CFG.get("MAX_UPLOAD_MB", "8")) * 1024 * 1024
 MACHINE = CFG.get("MACHINE_NAME") or socket.gethostname()
 EXTRA_HEALTH_URLS = [u.strip() for u in CFG.get("EXTRA_HEALTH_URLS", "").split(",") if u.strip()]
+STATUS_TOKEN = CFG.get("STATUS_TOKEN", "")          # optional; protects / and /health when reached through a tunnel
 
 if len(API_TOKEN) < 24:
     sys.exit("API_TOKEN in server.env must be at least 24 characters")
+if STATUS_TOKEN and len(STATUS_TOKEN) < 24:
+    sys.exit("STATUS_TOKEN in server.env must be at least 24 characters (or leave it empty)")
 
 import numpy as np, imageio_ffmpeg
 from faster_whisper import WhisperModel
@@ -126,10 +129,29 @@ def gpu_metrics():
 # ---------- API ----------
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 STARTED = time.time()
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "x-real-ip", "forwarded")
+
+
+def status_allowed(request: Request) -> bool:
+    """The dashboard and /health are private by default.
+
+    Allowed if the request carries STATUS_TOKEN (header X-Status-Token or ?token=),
+    or if it comes straight from this machine. A request that arrived through a
+    tunnel or reverse proxy also connects from 127.0.0.1, so it only counts as
+    local when no proxy header is present.
+    """
+    given = request.headers.get("x-status-token") or request.query_params.get("token") or ""
+    if STATUS_TOKEN and hmac.compare_digest(given.encode(), STATUS_TOKEN.encode()):
+        return True
+    direct = not any(h in request.headers for h in PROXY_HEADERS)
+    return direct and (request.client is not None and request.client.host in LOOPBACK)
 
 
 @app.get("/health")
-def health():
+def health(request: Request):
+    if not status_allowed(request):
+        return JSONResponse({"error": "not found"}, 404)
     m = gpu_metrics()
     return JSONResponse({
         "ok": True, "machine": MACHINE, "model": MODEL, "up_since": STARTED, "now": time.time(),
@@ -138,7 +160,8 @@ def health():
                   "avg_proc_s": round(w["proc_s"] / w["done"], 2) if w["done"] else None,
                   "last": w["last"], "precision": w["precision"], **m.get(w["gpu"], {})}
                  for w in WORKERS]},
-        headers={"Cache-Control": "no-store"})
+        # lets a dashboard on another machine read this endpoint (see EXTRA_HEALTH_URLS)
+        headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
 
 
 @app.post("/transcribe")
@@ -190,7 +213,7 @@ DASHBOARD = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px}
 .gpu{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}.gpu.busy{border-color:var(--amb)}
 .top{display:flex;justify-content:space-between;gap:10px}.gpu h2{margin:0;font-size:20px}.idx{color:var(--mut);font-size:13px;font-family:ui-monospace,monospace}
-.st{font-size:13px;font-weight:600;padding:4px 10px;border-radius:99px;background:rgba(95,211,154,.12);color:var(--ok);white-space:nowrap}
+.st{align-self:flex-start;flex-shrink:0;font-size:13px;font-weight:600;padding:4px 10px;border-radius:99px;background:rgba(95,211,154,.12);color:var(--ok);white-space:nowrap}
 .busy .st{background:rgba(240,179,84,.15);color:var(--amb)}.off .st{background:rgba(255,122,102,.12);color:var(--bad)}
 .big{display:flex;align-items:baseline;gap:8px;margin:14px 0 4px}.big b{font-size:48px;line-height:1}.big span{color:var(--mut)}
 .bar{font-size:13px;color:var(--mut);margin-top:10px}.bar .l{display:flex;justify-content:space-between;margin-bottom:4px}.bar .l b{color:var(--txt)}
@@ -205,7 +228,9 @@ DASHBOARD = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 const EXTRA=__EXTRA__;const M={};const f=(x,d=0)=>x==null?'-':Number(x).toFixed(d);
 const ago=s=>{s=Math.max(0,Math.round(s));return s<60?s+' s':s<3600?Math.round(s/60)+' min':s<86400?(s/3600).toFixed(1)+' h':(s/86400).toFixed(1)+' d'};
 const bar=(n,v,max,u,d=0)=>`<div class="bar"><div class="l"><span>${n}</span><b>${f(v,d)}${u}${max?' / '+f(max,d)+u:''}</b></div><div class="track"><div class="fill" style="width:${max&&v!=null?Math.min(100,v/max*100):0}%"></div></div></div>`;
-async function get(u){try{const r=await fetch(u,{cache:'no-store'});const d=await r.json();if(d&&d.machine)M[d.machine]={d,seen:Date.now()}}catch(e){}}
+const TOKEN=new URLSearchParams(location.search).get('token');
+const withToken=u=>TOKEN&&!/[?&]token=/.test(u)&&!/^https?:/.test(u)?u+(u.includes('?')?'&':'?')+'token='+encodeURIComponent(TOKEN):u;
+async function get(u){try{const r=await fetch(withToken(u),{cache:'no-store'});const d=await r.json();if(d&&d.machine)M[d.machine]={d,seen:Date.now()}}catch(e){}}
 function card(x,now,off){return `<div class="gpu ${x.busy&&!off?'busy':''}"><div class="top"><div><div class="idx">GPU ${x.gpu} · ${x.precision}</div><h2>${x.name.replace('NVIDIA ','').replace('GeForce ','')}</h2></div><div class="st">${off?'Offline':x.busy?'Transcribing…':'Idle'}</div></div>
 <div class="big"><b>${x.done}</b><span>files${x.failed?' · '+x.failed+' failed':''}</span></div>
 ${bar('GPU load',x.util,100,'%')}${bar('Memory',x.mem!=null?x.mem/1024:null,x.mem_total!=null?x.mem_total/1024:null,' GB',1)}
@@ -221,7 +246,9 @@ async function tick(){await Promise.all(['health',...EXTRA].map(get));draw()}tic
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard():
+def dashboard(request: Request):
+    if not status_allowed(request):
+        return HTMLResponse("Not found", 404)
     import json
     return DASHBOARD.replace("__EXTRA__", json.dumps(EXTRA_HEALTH_URLS))
 
